@@ -1,6 +1,7 @@
 """Помощник настройки: (1) Gemini превращает фразу вроде «сделай кнопку выдачи роли Гражданин» в план действий;
 (2) «блоки» — готовые мастера, работающие без ИИ. Оба варианта выдают один и тот же список действий,
 который администратор видит заранее и подтверждает. Ничего не применяется само."""
+import asyncio
 import json
 import logging
 import os
@@ -43,7 +44,7 @@ def _resolve(guild: discord.Guild, ftype: str, v):
     """Каналы и роли можно назвать по имени — превращаем в ID."""
     def one(x, kind):
         s = str(x or "").strip()
-        if s.isdigit():
+        if s.isdigit() or s.startswith("new:"):
             return s
         s = s.lstrip("#@").lower()
         pool = guild.roles if kind == "role" else guild.channels
@@ -90,6 +91,8 @@ def describe(a: dict) -> str:
         return f"{sch.get('icon', '')} Создать/изменить {sch.get('single', 'элемент')} «{name}»{extra}"
     if t == "delete_item":
         return f"🗑️ Удалить {ITEM_SCHEMAS.get(a.get('kind'), {}).get('single', 'элемент')} «{a.get('key')}»"
+    if t == "create_channel":
+        return f"📁 Создать канал «{a.get('name')}»" + (" (закрытый)" if a.get("private") else "")
     if t == "publish_panel":
         return f"📤 Опубликовать/обновить панель «{a.get('key')}» в Discord"
     return "Неизвестное действие"
@@ -120,6 +123,12 @@ def validate(guild, actions: list) -> tuple[list, list]:
             data = a.get("data") if isinstance(a.get("data"), dict) else {}
             data = {k: v for k, v in data.items() if k in _FIELD_TYPES[kind]}
             clean.append({"type": t, "kind": kind, "key": key, "data": _resolve_fields(guild, _FIELD_TYPES[kind], data)})
+        elif t == "create_channel":
+            name = re.sub(r"\s+", "-", str(a.get("name") or "").strip().lower())[:90]
+            if not name:
+                continue
+            clean.append({"type": t, "name": name, "private": bool(a.get("private")),
+                          "allow_roles": _resolve(guild, "roles", a.get("allow_roles") or []), "topic": str(a.get("topic") or "")[:200]})
         elif t == "publish_panel":
             key = str(a.get("key") or "").lower()
             if valid_key(key):
@@ -135,8 +144,42 @@ async def apply(bot, guild: discord.Guild, actions: list) -> list[dict]:
     await db.ensure_seed(guild.id)
     clean, notes = validate(guild, actions)
     out = [{"ok": False, "text": n} for n in notes]
+    made: dict[str, str] = {}
+
+    def sub(v):
+        if isinstance(v, str) and v.startswith("new:"):
+            return made.get(re.sub(r"\s+", "-", v[4:].strip().lower()), "")
+        if isinstance(v, list):
+            return [x for x in (sub(i) for i in v) if x != ""]
+        if isinstance(v, dict):
+            return {k: sub(i) for k, i in v.items()}
+        return v
+
     for a in clean:
+        a = sub(a) if a["type"] != "create_channel" else a
         try:
+            if a["type"] == "create_channel":
+                existing = discord.utils.find(lambda c: c.name == a["name"] and isinstance(c, discord.TextChannel), guild.channels)
+                if existing:
+                    made[a["name"]] = str(existing.id)
+                    out.append({"ok": True, "text": f"Канал «{a['name']}» уже есть — использую его"})
+                    continue
+                P = discord.PermissionOverwrite
+                ow = {guild.me: P(view_channel=True, send_messages=True, embed_links=True, read_message_history=True, manage_messages=True)}
+                if a["private"]:
+                    ow[guild.default_role] = P(view_channel=False)
+                    st = await db.settings(guild.id)
+                    for rid in list(a["allow_roles"]) + list(st.get("staff_roles") or []) + list(st.get("hr_roles") or []):
+                        r = guild.get_role(int(rid)) if str(rid).isdigit() else None
+                        if r:
+                            ow[r] = P(view_channel=True, send_messages=True, read_message_history=True)
+                ch = await guild.create_text_channel(a["name"], topic=a["topic"] or None, overwrites=ow, reason="Помощник настройки")
+                made[a["name"]] = str(ch.id)
+                cur = list((await db.settings(guild.id)).get("_setup_created") or [])
+                cur.append({"id": str(ch.id), "name": a["name"], "kind": "channel"})
+                await db.set_setting(guild.id, "_setup_created", cur)
+                out.append({"ok": True, "text": describe(a)})
+                continue
             if a["type"] == "set_setting":
                 patch = normalize_settings({a["key"]: a["value"]})
                 for k, v in patch.items():
@@ -154,6 +197,8 @@ async def apply(bot, guild: discord.Guild, actions: list) -> list[dict]:
                     out.append({"ok": False, "text": f"Панель «{a['key']}»: {err}"})
                     continue
             out.append({"ok": True, "text": describe(a)})
+        except discord.Forbidden:
+            out.append({"ok": False, "text": f"{describe(a)} — у бота нет права «Управление каналами»/«Управление ролями»"})
         except Exception as e:  # одно действие не должно ломать остальные
             log.exception("Ошибка действия помощника")
             out.append({"ok": False, "text": f"{describe(a)} — ошибка: {e}"})
@@ -173,6 +218,19 @@ def _new_key(prefix: str, existing: set) -> str:
 
 
 RECIPES = [
+    {"name": "army_request", "icon": "🪖", "title": "Запрос роли в армию (с одобрением и кадровым аудитом)",
+     "hint": "Кнопки: «Армия» (запрос → старший состав одобряет → выдаются роли и пишется кадровый аудит), «Гражданский» (сразу даёт роль) "
+             "и «Другое» (человек выбирает роль из списка, после одобрения получает её и армейские роли). Каналы, которых нет, бот создаст сам.",
+     "fields": [
+         {"key": "channel", "label": "Канал, где будут кнопки", "type": "channel", "default": None},
+         {"key": "title", "label": "Заголовок сообщения", "type": "text", "default": "Получение роли"},
+         {"key": "description", "label": "Текст сообщения", "type": "textarea", "default": "Выберите, кто вы. Заявки в армию рассматривает старший состав."},
+         {"key": "reviewer_roles", "label": "Старший состав (кто одобряет)", "type": "roles", "default": []},
+         {"key": "give_roles", "label": "Роли, которые выдаются при одобрении (армия)", "type": "roles", "default": []},
+         {"key": "civilian_role", "label": "Роль гражданского (выдаётся сразу, без одобрения)", "type": "role", "default": None},
+         {"key": "other_roles", "label": "Роли для кнопки «Другое» (человек выберет одну)", "type": "roles", "default": []},
+         {"key": "review_channel", "label": "Канал «Запросы роли» (пусто = бот создаст)", "type": "channel", "default": None},
+         {"key": "audit_channel", "label": "Канал кадрового аудита (пусто = найдёт «кадровый-аудит» или создаст)", "type": "channel", "default": None}]},
     {"name": "role_button", "icon": "🎭", "title": "Кнопка получения роли",
      "hint": "Сообщение с кнопкой: нажал — роль выдана, нажал ещё раз — снята.",
      "fields": [
@@ -213,8 +271,56 @@ async def build_recipe(bot, guild, name: str, p: dict) -> tuple[list, list]:
          for k, v in (p or {}).items()}
     text = lambda k, d="": str(p.get(k) or d).strip()
     notes = []
-    if not p.get("channel"):
+    if not p.get("channel") and name != "army_request":
         notes.append("Не выбран канал для сообщения — оно будет создано, но опубликовать его не получится, пока канал не указан.")
+    if name == "army_request":
+        acts = []
+        review = p.get("review_channel")
+        if not review:
+            acts.append({"type": "create_channel", "name": "запросы-роли", "private": True, "allow_roles": p.get("reviewer_roles") or []})
+            review = "new:запросы-роли"
+        audit = p.get("audit_channel")
+        if not audit:
+            found = discord.utils.find(lambda c: "кадровый-аудит" in c.name or "кадровый_аудит" in c.name, guild.text_channels)
+            if found:
+                audit = str(found.id)
+            else:
+                acts.append({"type": "create_channel", "name": "кадровый-аудит", "private": True, "allow_roles": p.get("reviewer_roles") or []})
+                audit = "new:кадровый-аудит"
+        if not p.get("reviewer_roles"):
+            notes.append("Не выбран старший состав: заявки сможет одобрять только администрация сервера.")
+        if not p.get("give_roles"):
+            notes.append("Не выбраны роли для выдачи при одобрении — одобрение ничего не выдаст.")
+        existing_f = set(await db.items(guild.id, "form"))
+        fa, fb = _new_key("army", existing_f), _new_key("armyx", existing_f)
+        pk = _new_key("panel", set(await db.items(guild.id, "panel")))
+        fields = [{"key": "fio", "label": "ФИО", "style": "short", "required": True, "placeholder": "Иванов Иван Иванович", "max_length": 80, "options": ""},
+                  {"key": "static", "label": "Статик", "style": "short", "required": True, "placeholder": "123456", "max_length": 10, "options": ""}]
+        base = {"kind": "custom", "mode": "application", "enabled": True, "review_channel": review, "reviewer_roles": p.get("reviewer_roles") or [],
+                "give_roles": p.get("give_roles") or [], "use_threads": True, "audit_channel": audit, "fields": fields,
+                "accept_text": "Запрос одобрен, роли выданы.", "deny_text": "Запрос отклонён."}
+        acts.append({"type": "save_item", "kind": "form", "key": fa, "data": {
+            **base, "title": "Запрос роли: армия",
+            "audit_text": "**Сотрудник:** {reviewer}\n**Принял сотрудника:** {user}\n**Согласно:** {link}\n**Дата:** {date}"}})
+        buttons = [{"label": "Армия", "action": f"form:{fa}", "style": "primary", "emoji": "🪖", "reply": ""}]
+        if p.get("civilian_role"):
+            buttons.append({"label": "Роль гражданского", "action": f"role:{p['civilian_role']}", "style": "success", "emoji": "", "reply": ""})
+        else:
+            notes.append("Не выбрана роль гражданского — кнопки «Роль гражданского» не будет.")
+        others = [r for r in (p.get("other_roles") or []) if str(r).isdigit()][:25]
+        if others:
+            choices = [{"label": (guild.get_role(int(r)).name if guild.get_role(int(r)) else str(r))[:80], "emoji": "", "color": "", "role": r} for r in others]
+            acts.append({"type": "save_item", "kind": "form", "key": fb, "data": {
+                **base, "title": "Запрос роли: другое", "choices": choices,
+                "audit_text": "**Сотрудник:** {reviewer}\n**Принял сотрудника:** {user}{on_role}\n**Согласно:** {link}\n**Дата:** {date}"}})
+            buttons.append({"label": "Другое", "action": f"form:{fb}", "style": "secondary", "emoji": "", "reply": ""})
+        else:
+            notes.append("Не выбраны роли для «Другое» — этой кнопки не будет.")
+        acts.append({"type": "save_item", "kind": "panel", "key": pk, "data": {
+            "channel": p.get("channel"), "title": text("title", "Получение роли"), "description": text("description"), "buttons": buttons}})
+        if p.get("channel"):
+            acts.append({"type": "publish_panel", "key": pk})
+        return acts, notes
     if name == "role_button":
         if not p.get("role"):
             return [], ["Выберите роль."]
@@ -299,11 +405,15 @@ SYSTEM = """Ты — помощник по настройке Discord-бота �
  {"type":"set_setting","key":...,"value":...}
  {"type":"save_item","kind":"form|panel|ticket|position","key":"латиница_цифры_подчёркивание","data":{только нужные поля}}
  {"type":"delete_item","kind":...,"key":...}
+ {"type":"create_channel","name":"запросы-роли","private":true,"allow_roles":[ID ролей, которые должны видеть канал]}
  {"type":"publish_panel","key":...}   (после создания или изменения панели, если известен канал)
 Правила:
 - Каналы и роли указывай по ID из списков ниже (поля типа channel/role/roles). Если подходящего канала или роли нет — не выдумывай ID: оставь поле пустым и скажи об этом в reply.
 - Кнопка панели: {"label","action","style","emoji","reply"}. action: "form:<ключ формы>", "ticket:<ключ категории>", "role:<ID роли>" (выдать/снять роль), "reply" (ответить текстом из поля reply), "cab:home", "file:me", "roster:show" или ссылка https://… Форма и панель должны существовать — создавай их в том же плане, ключ формы в action должен совпадать с key.
 - Поле формы: {"key","label","style":"short|long|select","options":"вар1, вар2","required","placeholder","max_length"}; в форме до 5 полей.
+- Нового канала ещё нет — создай его действием create_channel и ссылайся на него в полях как "new:имя-канала" (например "new:запросы-роли"). Существующие каналы используй по ID.
+- Заявка с одобрением: форма mode="application", review_channel — канал заявок, reviewer_roles — кто одобряет, give_roles — роли, выдаваемые при одобрении. Кадровый аудит после одобрения: audit_channel + audit_text с подстановками {user} (заявитель), {reviewer} (кто одобрил), {on_role} (« на РОЛЬ», если выбран вариант), {link} (ссылка на заявку), {date}. Пример audit_text: "**Сотрудник:** {reviewer}\n**Принял сотрудника:** {user}{on_role}\n**Согласно:** {link}\n**Дата:** {date}".
+- Вариант выбора перед формой (choices): {"label","role"} — выбранная роль выдаётся при одобрении вместе с give_roles. Кнопка, мгновенно выдающая роль без одобрения: action "role:<ID>".
 - Если просьба неясна или чего-то не хватает, верни пустой actions и задай уточняющий вопрос в reply.
 - Не делай того, о чём не просили. Не трогай существующие элементы без необходимости. Пиши коротко.
 """
@@ -333,11 +443,14 @@ async def ask(prompt: str, context: str, history: list | None = None) -> dict:
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}}
     last = "нет ответа"
     async with httpx.AsyncClient(timeout=60) as c:
+      for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(3)
         for key in keys:
             if _state["bad"].get(key, 0) > time.time():
                 continue
-            models = [os.getenv("GEMINI_MODEL") or "gemini-flash-latest", "gemini-2.5-flash"]
-            tried = set()
+            models = [os.getenv("GEMINI_MODEL") or "gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"]
+            tried, n429 = set(), 0
             while models:
                 model = models.pop(0)
                 if model in tried:
@@ -365,8 +478,16 @@ async def ask(prompt: str, context: str, history: list | None = None) -> dict:
                     _state["models"] = await _list_models(c, key)
                     models += _state["models"][:3]
                     continue
-                if r.status_code in (400, 401, 403, 429, 500, 502, 503):
-                    _state["bad"][key] = time.time() + (600 if r.status_code in (400, 401, 403) else 60)
+                if r.status_code == 429:
+                    n429 += 1
+                    if n429 >= 2:  # лимит ключа исчерпан — не мучаем его, берём следующий
+                        _state["bad"][key] = time.time() + (3600 if "per day" in msg.lower() or "daily" in msg.lower() else 300)
+                        break
+                    continue
+                if r.status_code in (500, 502, 503, 504):
+                    continue  # модель перегружена — пробуем другую модель с тем же ключом
+                if r.status_code in (400, 401, 403):
+                    _state["bad"][key] = time.time() + 600
                 break  # пробуем следующий ключ
     raise AIError(f"Не удалось получить ответ от Gemini. {last}. Можно пользоваться блоками — они работают без ИИ.")
 

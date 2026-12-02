@@ -125,6 +125,7 @@ ITEM_SCHEMAS = {
                 F("label", "Название", "text", "Вариант"),
                 F("emoji", "Эмодзи", "text", ""),
                 F("color", "Цвет сообщения", "color", ""),
+                F("role", "Роль, которую выдать при одобрении этого варианта", "role", None),
             ]),
             F("enabled", "Включена", "bool", True),
             F("allowed_roles", "Кому доступна форма (пусто = всем)", "roles", []),
@@ -137,6 +138,8 @@ ITEM_SCHEMAS = {
             F("remove_roles", "Роли, снимаемые при одобрении", "roles", []),
             F("accept_text", "Текст при одобрении", "textarea", "Ваша заявка одобрена."),
             F("deny_text", "Текст при отказе", "textarea", "Ваша заявка отклонена."),
+            F("audit_channel", "Канал кадрового аудита (сюда бот напишет запись после одобрения)", "channel", None),
+            F("audit_text", "Текст записи в аудите. Подстановки: {user} {reviewer} {role} {on_role} {link} {date}", "textarea", ""),
             F("cooldown_min", "Пауза между заявками, мин", "number", 0),
             F("fields", "Поля формы (до 5)", "list", [], max=5, item=[
                 F("key", "Ключ (латиница)", "text", "field"),

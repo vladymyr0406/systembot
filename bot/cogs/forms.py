@@ -208,6 +208,8 @@ class Forms(commands.Cog):
             return await self.post_message(interaction, key, form, values, choice)
         if choice:
             values["_choice"] = choice["label"]
+            if choice.get("role"):
+                values["_choice_role"] = str(choice["role"])
         db, guild, user = self.bot.db, interaction.guild, interaction.user
         s = await db.settings(guild.id)
         if form.get("kind") in ("profile", "change"):
@@ -289,6 +291,32 @@ class Forms(commands.Cog):
             return await interaction.response.send_message("Нельзя рассматривать собственную заявку.", ephemeral=True)
         await interaction.response.send_modal(ReviewModal(self, op, app_id))
 
+    async def post_audit(self, guild, s, form, app, data, reviewer) -> list[str]:
+        """Автоматическая запись в кадровый аудит после одобрения (шаблон задаётся в форме)."""
+        tpl = (form.get("audit_text") or "").strip()
+        ch = chan(guild, form.get("audit_channel"))
+        if not tpl or not ch or not hasattr(ch, "send"):
+            return []
+        role = guild.get_role(int(data["_choice_role"])) if str(data.get("_choice_role") or "").isdigit() else None
+        link = ""
+        if app.get("channel_id") and app.get("message_id"):
+            link = f"https://discord.com/channels/{guild.id}/{app['channel_id']}/{app['message_id']}"
+        ts = now()
+        vals = {"user": f"<@{app['user_id']}>", "reviewer": reviewer.mention,
+                "role": role.mention if role else (data.get("_choice") or ""),
+                "on_role": f" на {role.mention}" if role else (f" на «{data['_choice']}»" if data.get("_choice") else ""),
+                "link": f"[ссылка]({link})" if link else "—", "date": f"<t:{int(ts)}:f>"}
+        try:
+            text = tpl.format_map(type("D", (dict,), {"__missing__": lambda self, k: "{" + k + "}"})(vals))
+        except (ValueError, IndexError):
+            text = tpl
+        try:
+            await ch.send(embed=make_embed(s, title=f"Кадровый аудит · {form.get('title') or ''}".strip(" ·"), desc=text[:4000]),
+                          allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            return ["не удалось написать в канал аудита"]
+        return []
+
     async def finish(self, interaction: discord.Interaction, app_id: int, op: str, reason: str):
         db, guild = self.bot.db, interaction.guild
         await interaction.response.defer(ephemeral=True)
@@ -315,7 +343,10 @@ class Forms(commands.Cog):
                         notes.append("не удалось сменить ник")
             if member:
                 try:
-                    add = [guild.get_role(int(r)) for r in form.get("give_roles") or []]
+                    ids = list(form.get("give_roles") or [])
+                    if data.get("_choice_role") and data["_choice_role"] not in ids:
+                        ids.append(data["_choice_role"])
+                    add = [guild.get_role(int(r)) for r in ids]
                     rem = [guild.get_role(int(r)) for r in form.get("remove_roles") or []]
                     add, rem = [r for r in add if r], [r for r in rem if r]
                     if add:
@@ -326,6 +357,8 @@ class Forms(commands.Cog):
                     notes.append("роли не выданы: роль бота должна стоять в списке ролей ВЫШЕ выдаваемых, и у бота нужно право «Управление ролями»")
                 except discord.HTTPException:
                     notes.append("не удалось выдать/снять роли")
+        if status == "approved":
+            notes += await self.post_audit(guild, s, form, app, data, interaction.user)
         text = form.get("accept_text") if status == "approved" else form.get("deny_text")
         title = f"Заявка #{app_id} {'одобрена' if status == 'approved' else 'отклонена'}"
         body = f"{text or ''}\n\n**Форма:** {form.get('title')}"
