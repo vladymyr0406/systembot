@@ -194,7 +194,7 @@ function nav() {
     h('h4', {}, 'Настройки'), sch.map(g => a(`#/s/${g.group}`, g.icon, g.title)),
     h('h4', {}, 'Конструктор'), Object.entries(ik).map(([k, v]) => a(`#/i/${k}`, v.icon, v.title)), a('#/news', '📰', 'Отправить новость'),
     h('h4', {}, 'Данные'), Object.entries(TBL).map(([k, v]) => a(`#/d/${k}`, v.icon, v.title)),
-    h('h4', {}, 'Сервис'), a('#/setup', '🪄', 'Автонастройка каналов'), a('#/backup', '💾', 'Экспорт и импорт'));
+    h('h4', {}, 'Сервис'), a('#/ai', '🤖', 'Помощник'), a('#/setup', '🪄', 'Автонастройка каналов'), a('#/backup', '💾', 'Экспорт и импорт'));
 }
 
 async function shell() {
@@ -236,6 +236,7 @@ async function route() {
     else if (kind === 'd') await viewData(main, a);
     else if (kind === 'news') await viewNews(main);
     else if (kind === 'setup') await viewSetup(main);
+    else if (kind === 'ai') await viewAssistant(main);
     else if (kind === 'backup') viewBackup(main);
     else await viewOverview(main);
   } catch (e) { main.append(h('p', { class: 'sub' }, 'Ошибка: ' + e.message)); }
@@ -490,6 +491,70 @@ async function viewSetup(main) {
       h('label', { class: 'sw' }, pub, h('span', { class: 't' }), h('span', {}, 'Сразу опубликовать панели с кнопками')),
       h('label', { class: 'sw' }, over, h('span', { class: 't' }), h('span', {}, 'Заменить уже выбранные каналы новыми'))),
     h('div', { style: 'margin-top:20px' }, go), out, created);
+}
+
+/* ---------- помощник ---------- */
+async function viewAssistant(main) {
+  const info = await api(G('/assistant'));
+  const plan = h('div', {});
+  const hist = [];
+  const showPlan = (r, source) => {
+    const acts = r.actions || [];
+    const boxes = acts.map(() => { const c = h('input', { type: 'checkbox' }); c.checked = true; return c; });
+    const apply = h('button', { class: 'btn pri', onclick: async e => {
+      const chosen = acts.filter((_, i) => boxes[i].checked).map(({ text, ...a }) => a);
+      if (!chosen.length) return toast('Ничего не выбрано', true);
+      e.target.disabled = true;
+      try {
+        const res = await api(G('/assistant/apply'), { method: 'POST', body: { actions: chosen } });
+        S.meta = await api(G('/meta'));
+        plan.replaceChildren(h('div', { class: 'field' }, h('h3', { class: 'sec', style: 'margin-top:0' }, 'Готово'),
+          res.results.map(x => h('div', { style: 'margin:4px 0' }, (x.ok ? '✅ ' : '⚠️ ') + x.text))));
+      } catch (er) { toast(er.message, true); e.target.disabled = false; }
+    } }, 'Применить выбранное');
+    plan.replaceChildren(h('div', { class: 'field' },
+      h('h3', { class: 'sec', style: 'margin-top:0' }, acts.length ? 'План — проверьте и подтвердите' : 'Действий нет'),
+      r.reply && h('p', { style: 'margin:0 0 10px;white-space:pre-wrap' }, r.reply),
+      acts.map((a, i) => h('label', { class: 'sw', style: 'margin:6px 0' }, boxes[i], h('span', { class: 't' }), h('span', {}, a.text))),
+      (r.notes || []).map(n => h('div', { class: 'hint' }, '⚠️ ' + n)),
+      acts.length > 0 && h('div', { style: 'margin-top:12px' }, apply)));
+  };
+
+  const ta = h('textarea', { rows: 4, placeholder: 'Например: «Сделай кнопку в канале #правила, по которой выдаётся роль Гражданин» или «Создай форму заявки в полицию с вопросами ФИО, стаж, почему хотите вступить; заявки в канал #заявки»' });
+  const ask = h('button', { class: 'btn pri', onclick: async e => {
+    const prompt = ta.value.trim(); if (!prompt) return;
+    e.target.disabled = true; e.target.textContent = 'Думаю…';
+    try {
+      const r = await api(G('/assistant/plan'), { method: 'POST', body: { prompt, history: hist } });
+      hist.push({ role: 'user', text: prompt }, { role: 'ai', text: r.reply || '' });
+      showPlan(r); if (!r.actions.length) ta.value = '';
+    } catch (er) { toast(er.message, true); }
+    e.target.disabled = false; e.target.textContent = 'Составить план';
+  } }, 'Составить план');
+
+  const aiBox = h('div', { class: 'fields' },
+    h('div', { class: 'field' }, h('label', { class: 'l' }, 'Что нужно сделать?'), ta),
+    info.ai ? h('div', {}, ask)
+      : h('div', { class: 'hint' }, 'Ключ Gemini не подключён. На хостинге добавьте переменную GEMINI_API_KEYS (ключи через запятую) и перезапустите бота. Пока можно пользоваться блоками ниже.'));
+  if (!info.ai) { ta.disabled = true; }
+
+  const blocks = info.recipes.map(rc => {
+    const form = buildForm(rc.fields, {});
+    const out = h('div', {});
+    const go = h('button', { class: 'btn pri', onclick: async e => {
+      e.target.disabled = true;
+      try { const r = await api(G('/assistant/recipe'), { method: 'POST', body: { name: rc.name, params: form.collect() } }); showPlan(r); plan.scrollIntoView({ behavior: 'smooth' }); }
+      catch (er) { toast(er.message, true); }
+      e.target.disabled = false;
+    } }, 'Составить план');
+    return h('details', { class: 'field' }, h('summary', { style: 'cursor:pointer;font-weight:600' }, `${rc.icon} ${rc.title}`),
+      h('p', { class: 'hint' }, rc.hint), form.el, h('div', { style: 'margin-top:12px' }, go), out);
+  });
+
+  main.append(h('h1', { class: 'title' }, '🤖 Помощник'),
+    h('p', { class: 'sub' }, 'Опишите словами, что настроить — помощник составит план. Ничего не применяется, пока вы не нажмёте «Применить».'),
+    aiBox, plan,
+    h('h3', { class: 'sec' }, 'Блоки — без ИИ'), h('div', { class: 'fields' }, blocks));
 }
 
 /* ---------- экспорт / импорт ---------- */

@@ -322,6 +322,8 @@ class Forms(commands.Cog):
                         await member.add_roles(*add, reason=f"Заявка #{app_id}")
                     if rem:
                         await member.remove_roles(*rem, reason=f"Заявка #{app_id}")
+                except discord.Forbidden:
+                    notes.append("роли не выданы: роль бота должна стоять в списке ролей ВЫШЕ выдаваемых, и у бота нужно право «Управление ролями»")
                 except discord.HTTPException:
                     notes.append("не удалось выдать/снять роли")
         text = form.get("accept_text") if status == "approved" else form.get("deny_text")

@@ -15,7 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 from bot import config
-from bot import autosetup
+from bot import assistant, autosetup
+from bot.assistant import post_process
 from bot.cogs.news import build_payload, post_news
 from bot.cogs.panels import publish_panel
 from bot.cogs.service import collect_status
@@ -227,22 +228,7 @@ def create_app(bot) -> FastAPI:
         if kind not in ITEM_SCHEMAS:
             raise HTTPException(404, "Неизвестный раздел")
 
-    def _post(kind: str, data: dict) -> dict:
-        if kind == "form":
-            seen, fields = set(), []
-            for i, f in enumerate(data["fields"][:5]):
-                key = re.sub(r"[^a-z0-9_]", "", str(f["key"]).lower()) or f"field{i + 1}"
-                while key in seen:
-                    key += "_"
-                seen.add(key)
-                f["key"] = key
-                f["max_length"] = max(1, min(int(f["max_length"] or 100), 4000))
-                f["label"] = f["label"][:45] or "Поле"
-                fields.append(f)
-            data["fields"] = fields
-        if kind == "position":
-            data["rank"], data["slots"] = int(data["rank"] or 0), max(0, int(data["slots"] or 0))
-        return data
+    _post = post_process
 
     @app.get("/api/g/{gid}/items/{kind}")
     async def list_items(gid: int, kind: str, g: discord.Guild = Depends(guild_ctx)):
@@ -282,6 +268,42 @@ def create_app(bot) -> FastAPI:
                 pass
         await bot.db.del_item(g.id, kind, key)
         return {"ok": True}
+
+    # --- помощник (Gemini + блоки) ---
+    ai_hits: dict[str, list] = {}
+
+    @app.get("/api/g/{gid}/assistant")
+    async def ai_info(gid: int, g: discord.Guild = Depends(guild_ctx)):
+        return {"ai": bool(assistant.api_keys()), "recipes": assistant.RECIPES}
+
+    @app.post("/api/g/{gid}/assistant/plan")
+    async def ai_plan(gid: int, request: Request, sess: dict = Depends(current_session), g: discord.Guild = Depends(guild_ctx)):
+        b = await request.json()
+        prompt = str(b.get("prompt") or "").strip()
+        if not prompt:
+            raise HTTPException(400, "Напишите, что нужно сделать")
+        hits = [t for t in ai_hits.get(sess["uid"], []) if t > time.time() - 60]
+        if len(hits) >= 10:
+            raise HTTPException(429, "Слишком часто — подождите минуту")
+        ai_hits[sess["uid"]] = hits + [time.time()]
+        try:
+            res = await assistant.ask(prompt, await assistant.server_context(bot, g), b.get("history"))
+        except assistant.AIError as e:
+            raise HTTPException(503, str(e))
+        acts, notes = assistant.validate(g, res.get("actions") if isinstance(res, dict) else [])
+        return {"reply": str(res.get("reply") or "")[:1500] if isinstance(res, dict) else "", "notes": notes, "actions": assistant.with_text(acts)}
+
+    @app.post("/api/g/{gid}/assistant/recipe")
+    async def ai_recipe(gid: int, request: Request, g: discord.Guild = Depends(guild_ctx)):
+        b = await request.json()
+        acts, notes = await assistant.build_recipe(bot, g, str(b.get("name")), b.get("params") or {})
+        acts, more = assistant.validate(g, acts)
+        return {"notes": notes + more, "actions": assistant.with_text(acts)}
+
+    @app.post("/api/g/{gid}/assistant/apply")
+    async def ai_apply(gid: int, request: Request, g: discord.Guild = Depends(guild_ctx)):
+        b = await request.json()
+        return {"results": await assistant.apply(bot, g, b.get("actions") or [])}
 
     @app.post("/api/g/{gid}/panels/{key}/publish")
     async def publish(gid: int, key: str, g: discord.Guild = Depends(guild_ctx)):
