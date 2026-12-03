@@ -500,7 +500,7 @@ async function viewAssistant(main) {
   const hist = [];
   const showPlan = (r, source) => {
     const acts = r.actions || [];
-    const boxes = acts.map(() => { const c = h('input', { type: 'checkbox' }); c.checked = true; return c; });
+    const boxes = acts.map(a => { const c = h('input', { type: 'checkbox' }); c.checked = !a.danger; return c; });
     const apply = h('button', { class: 'btn pri', onclick: async e => {
       const chosen = acts.filter((_, i) => boxes[i].checked).map(({ text, ...a }) => a);
       if (!chosen.length) return toast('Ничего не выбрано', true);
@@ -517,6 +517,7 @@ async function viewAssistant(main) {
       r.reply && h('p', { style: 'margin:0 0 10px;white-space:pre-wrap' }, r.reply),
       acts.map((a, i) => h('label', { class: 'sw', style: 'margin:6px 0' }, boxes[i], h('span', { class: 't' }), h('span', {}, a.text))),
       (r.notes || []).map(n => h('div', { class: 'hint' }, '⚠️ ' + n)),
+      acts.some(a => a.danger) && h('div', { class: 'hint' }, '⚠️ Опасные действия (удаление, исключение, бан, админ-права) по умолчанию не отмечены. Отметьте галочкой только то, что точно нужно.'),
       acts.length > 0 && h('div', { style: 'margin-top:12px' }, apply)));
   };
 

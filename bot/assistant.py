@@ -74,6 +74,189 @@ def _resolve_fields(guild, fields: dict, data: dict) -> dict:
 
 
 # ---------------------------------------------------------------- описание и применение плана
+
+# ---------------------------------------------------------------- управление сервером
+SERVER_KEYS = {
+    "create_role": {"name", "color", "permissions", "hoist", "mentionable"},
+    "edit_role": {"role", "name", "color", "permissions", "hoist", "mentionable"},
+    "delete_role": {"role"},
+    "give_role": {"member", "role"},
+    "take_role": {"member", "role"},
+    "create_category": {"name", "private", "allow_roles"},
+    "edit_channel": {"channel", "name", "topic", "category", "nsfw", "slowmode"},
+    "set_permissions": {"channel", "role", "allow", "deny"},
+    "delete_channel": {"channel"},
+    "send_message": {"channel", "text"},
+    "rename_member": {"member", "nick"},
+    "timeout_member": {"member", "minutes", "reason"},
+    "kick_member": {"member", "reason"},
+    "ban_member": {"member", "reason"},
+}
+SERVER_KEYS["create_channel"] = {"name", "private", "allow_roles", "topic", "channel_type", "category"}
+_PERM_NAMES = set(discord.Permissions.VALID_FLAGS)
+_DANGER_PERMS = {"administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members", "manage_webhooks"}
+
+
+def _perms(v) -> list[str]:
+    return [p for p in (v if isinstance(v, list) else [v]) if isinstance(p, str) and p in _PERM_NAMES]
+
+
+def is_danger(a: dict) -> bool:
+    t = a.get("type")
+    if t in ("delete_role", "delete_channel", "kick_member", "ban_member"):
+        return True
+    return t in ("edit_role", "create_role", "set_permissions") and bool(set(_perms(a.get("permissions") or []) + _perms(a.get("allow") or [])) & _DANGER_PERMS)
+
+
+def _norm_name(x) -> str:
+    return re.sub(r"\s+", "-", str(x or "").strip().lower())
+
+
+def _find_role(guild, x):
+    s = str(x or "").strip()
+    if s.lower() in ("everyone", "@everyone", "все"):
+        return guild.default_role
+    if s.isdigit():
+        return guild.get_role(int(s))
+    m = re.search(r"\d{15,}", s)
+    if m:
+        return guild.get_role(int(m.group()))
+    s = s.lstrip("@").lower()
+    return discord.utils.find(lambda r: r.name.lower() == s, guild.roles) or discord.utils.find(lambda r: s and s in r.name.lower(), guild.roles)
+
+
+def _find_channel(guild, x):
+    s = str(x or "").strip()
+    m = re.search(r"\d{15,}", s)
+    if s.isdigit() or m:
+        return guild.get_channel(int(s if s.isdigit() else m.group()))
+    s = _norm_name(s.lstrip("#"))
+    return discord.utils.find(lambda c: _norm_name(c.name) == s, guild.channels) or \
+        discord.utils.find(lambda c: s and s in _norm_name(c.name), guild.channels)
+
+
+def _find_member(guild, x):
+    s = str(x or "").strip()
+    m = re.search(r"\d{15,}", s)
+    if s.isdigit() or m:
+        return guild.get_member(int(s if s.isdigit() else m.group()))
+    s = s.lstrip("@").lower()
+    return discord.utils.find(lambda u: s in (u.name.lower(), u.display_name.lower()), guild.members)
+
+
+def _color(v):
+    try:
+        return discord.Colour(int(str(v).lstrip("#"), 16)) if v else discord.Colour.default()
+    except ValueError:
+        return discord.Colour.default()
+
+
+def _overwrites(guild, a):
+    P = discord.PermissionOverwrite
+    ow = {guild.me: P(view_channel=True, send_messages=True, embed_links=True, read_message_history=True, manage_messages=True, connect=True)}
+    if a.get("private"):
+        ow[guild.default_role] = P(view_channel=False)
+        for rid in a.get("allow_roles") or []:
+            r = _find_role(guild, rid)
+            if r:
+                ow[r] = P(view_channel=True, send_messages=True, read_message_history=True, connect=True)
+    return ow
+
+
+async def do_server(guild, db, a: dict, made: dict) -> str:
+    t, reason = a["type"], "Помощник настройки"
+    if t == "create_role":
+        r = await guild.create_role(name=str(a["name"])[:90], colour=_color(a.get("color")), hoist=bool(a.get("hoist")),
+                                    mentionable=bool(a.get("mentionable")), permissions=discord.Permissions(**{p: True for p in _perms(a.get("permissions") or [])}), reason=reason)
+        made[_norm_name(r.name)] = str(r.id)
+        return f"Создана роль «{r.name}»"
+    if t in ("edit_role", "delete_role"):
+        r = _find_role(guild, a.get("role"))
+        if not r or r.is_default() and t == "delete_role":
+            raise ValueError(f"роль «{a.get('role')}» не найдена")
+        if t == "delete_role":
+            await r.delete(reason=reason)
+            return f"Удалена роль «{r.name}»"
+        kw = {}
+        if a.get("name"): kw["name"] = str(a["name"])[:90]
+        if a.get("color"): kw["colour"] = _color(a["color"])
+        if "hoist" in a: kw["hoist"] = bool(a["hoist"])
+        if "mentionable" in a: kw["mentionable"] = bool(a["mentionable"])
+        if a.get("permissions") is not None: kw["permissions"] = discord.Permissions(**{p: True for p in _perms(a["permissions"])})
+        await r.edit(reason=reason, **kw)
+        return f"Изменена роль «{r.name}»"
+    if t in ("give_role", "take_role"):
+        m, r = _find_member(guild, a.get("member")), _find_role(guild, a.get("role"))
+        if not m: raise ValueError(f"участник «{a.get('member')}» не найден (укажите ID или точный ник)")
+        if not r: raise ValueError(f"роль «{a.get('role')}» не найдена")
+        await (m.add_roles if t == "give_role" else m.remove_roles)(r, reason=reason)
+        return f"{'Выдана' if t == 'give_role' else 'Снята'} роль «{r.name}» · {m.display_name}"
+    if t == "create_category":
+        c = await guild.create_category(str(a["name"])[:90], overwrites=_overwrites(guild, a), reason=reason)
+        made[_norm_name(c.name)] = str(c.id)
+        return f"Создана категория «{c.name}»"
+    if t == "create_channel":
+        name = _norm_name(a["name"])
+        cat = _find_channel(guild, a.get("category")) if a.get("category") else None
+        cat = cat if isinstance(cat, discord.CategoryChannel) else None
+        kw = dict(category=cat, overwrites=_overwrites(guild, a), reason=reason)
+        kind = a.get("channel_type") or "text"
+        if kind == "voice":
+            c = await guild.create_voice_channel(name, **kw)
+        elif kind == "forum":
+            c = await guild.create_forum(name, topic=a.get("topic") or None, **kw)
+        else:
+            c = await guild.create_text_channel(name, topic=a.get("topic") or None, **kw)
+        made[_norm_name(c.name)] = str(c.id)
+        cur = list((await db.settings(guild.id)).get("_setup_created") or [])
+        cur.append({"id": str(c.id), "name": c.name, "kind": "channel"})
+        await db.set_setting(guild.id, "_setup_created", cur)
+        return f"Создан канал «{c.name}»" + (" (закрытый)" if a.get("private") else "")
+    if t in ("edit_channel", "delete_channel", "set_permissions", "send_message"):
+        c = _find_channel(guild, a.get("channel"))
+        if not c: raise ValueError(f"канал «{a.get('channel')}» не найден")
+        if t == "delete_channel":
+            await c.delete(reason=reason)
+            return f"Удалён канал «{c.name}»"
+        if t == "send_message":
+            if not hasattr(c, "send"): raise ValueError("в этот канал нельзя писать")
+            await c.send(str(a.get("text") or "")[:2000], allowed_mentions=discord.AllowedMentions(roles=True, users=True, everyone=False))
+            return f"Отправлено сообщение в «{c.name}»"
+        if t == "set_permissions":
+            r = _find_role(guild, a.get("role"))
+            if not r: raise ValueError(f"роль «{a.get('role')}» не найдена")
+            ow = discord.PermissionOverwrite()
+            for p in _perms(a.get("allow") or []): setattr(ow, p, True)
+            for p in _perms(a.get("deny") or []): setattr(ow, p, False)
+            await c.set_permissions(r, overwrite=ow, reason=reason)
+            return f"Права «{r.name}» в «{c.name}» обновлены"
+        kw = {}
+        if a.get("name"): kw["name"] = _norm_name(a["name"])[:90]
+        if "topic" in a and hasattr(c, "topic"): kw["topic"] = str(a["topic"] or "")[:1000]
+        if "nsfw" in a and hasattr(c, "nsfw"): kw["nsfw"] = bool(a["nsfw"])
+        if "slowmode" in a and isinstance(c, discord.TextChannel): kw["slowmode_delay"] = max(0, min(int(a["slowmode"] or 0), 21600))
+        if a.get("category"):
+            cat = _find_channel(guild, a["category"])
+            if isinstance(cat, discord.CategoryChannel): kw["category"] = cat
+        await c.edit(reason=reason, **kw)
+        return f"Изменён канал «{c.name}»"
+    m = _find_member(guild, a.get("member"))
+    if not m: raise ValueError(f"участник «{a.get('member')}» не найден (укажите ID или точный ник)")
+    if t == "rename_member":
+        await m.edit(nick=str(a.get("nick") or "")[:32] or None, reason=reason)
+        return f"Ник {m.name} изменён"
+    if t == "timeout_member":
+        import datetime
+        mins = max(0, min(int(a.get("minutes") or 0), 40320))
+        await m.timeout(datetime.timedelta(minutes=mins) if mins else None, reason=str(a.get("reason") or reason)[:400])
+        return f"Мут {m.display_name}: {mins} мин" if mins else f"Мут снят: {m.display_name}"
+    if t == "kick_member":
+        await m.kick(reason=str(a.get("reason") or reason)[:400]); return f"Исключён {m.display_name}"
+    if t == "ban_member":
+        await m.ban(reason=str(a.get("reason") or reason)[:400]); return f"Забанен {m.display_name}"
+    raise ValueError("неизвестное действие")
+
+
 def describe(a: dict) -> str:
     t = a.get("type")
     if t == "set_setting":
@@ -91,8 +274,19 @@ def describe(a: dict) -> str:
         return f"{sch.get('icon', '')} Создать/изменить {sch.get('single', 'элемент')} «{name}»{extra}"
     if t == "delete_item":
         return f"🗑️ Удалить {ITEM_SCHEMAS.get(a.get('kind'), {}).get('single', 'элемент')} «{a.get('key')}»"
+    if t in SERVER_KEYS and t != "create_channel":
+        who = a.get("member") or a.get("role") or a.get("channel") or a.get("name") or ""
+        extra = ""
+        if a.get("role") and a.get("member"): extra = f" ← {a['role']}"
+        if a.get("name") and t == "edit_role": extra = f" → «{a['name']}»"
+        if a.get("text"): extra = f": {str(a['text'])[:60]}"
+        label = {"create_role": "Создать роль", "edit_role": "Изменить роль", "delete_role": "Удалить роль", "give_role": "Выдать роль",
+                 "take_role": "Снять роль", "create_category": "Создать категорию", "edit_channel": "Изменить канал",
+                 "set_permissions": "Права доступа", "delete_channel": "Удалить канал", "send_message": "Написать в канал",
+                 "rename_member": "Сменить ник", "timeout_member": "Мут", "kick_member": "Исключить", "ban_member": "Забанить"}[t]
+        return f"{'⚠️ ' if is_danger(a) else ''}{label}: {who}{extra}"
     if t == "create_channel":
-        return f"📁 Создать канал «{a.get('name')}»" + (" (закрытый)" if a.get("private") else "")
+        return f"📁 Создать канал «{a.get('name')}»" + (" (закрытый)" if a.get("private") else "") + (f" · {a['channel_type']}" if a.get("channel_type") not in (None, "text") else "")
     if t == "publish_panel":
         return f"📤 Опубликовать/обновить панель «{a.get('key')}» в Discord"
     return "Неизвестное действие"
@@ -123,12 +317,17 @@ def validate(guild, actions: list) -> tuple[list, list]:
             data = a.get("data") if isinstance(a.get("data"), dict) else {}
             data = {k: v for k, v in data.items() if k in _FIELD_TYPES[kind]}
             clean.append({"type": t, "kind": kind, "key": key, "data": _resolve_fields(guild, _FIELD_TYPES[kind], data)})
-        elif t == "create_channel":
-            name = re.sub(r"\s+", "-", str(a.get("name") or "").strip().lower())[:90]
-            if not name:
-                continue
-            clean.append({"type": t, "name": name, "private": bool(a.get("private")),
-                          "allow_roles": _resolve(guild, "roles", a.get("allow_roles") or []), "topic": str(a.get("topic") or "")[:200]})
+        elif t in SERVER_KEYS:
+            c = {k: v for k, v in a.items() if k in SERVER_KEYS[t] or k == "type"}
+            if t in ("create_channel", "create_category"):
+                c["name"] = re.sub(r"\s+", "-", str(c.get("name") or "").strip().lower())[:90] if t == "create_channel" else str(c.get("name") or "").strip()[:90]
+                if not c["name"]:
+                    continue
+                c["allow_roles"] = _resolve(guild, "roles", c.get("allow_roles") or [])
+                c["private"] = bool(c.get("private"))
+                if c.get("channel_type") not in ("text", "voice", "forum"):
+                    c["channel_type"] = "text"
+            clean.append(c)
         elif t == "publish_panel":
             key = str(a.get("key") or "").lower()
             if valid_key(key):
@@ -156,29 +355,16 @@ async def apply(bot, guild: discord.Guild, actions: list) -> list[dict]:
         return v
 
     for a in clean:
-        a = sub(a) if a["type"] != "create_channel" else a
+        a = sub(a)
         try:
-            if a["type"] == "create_channel":
-                existing = discord.utils.find(lambda c: c.name == a["name"] and isinstance(c, discord.TextChannel), guild.channels)
-                if existing:
-                    made[a["name"]] = str(existing.id)
-                    out.append({"ok": True, "text": f"Канал «{a['name']}» уже есть — использую его"})
-                    continue
-                P = discord.PermissionOverwrite
-                ow = {guild.me: P(view_channel=True, send_messages=True, embed_links=True, read_message_history=True, manage_messages=True)}
-                if a["private"]:
-                    ow[guild.default_role] = P(view_channel=False)
-                    st = await db.settings(guild.id)
-                    for rid in list(a["allow_roles"]) + list(st.get("staff_roles") or []) + list(st.get("hr_roles") or []):
-                        r = guild.get_role(int(rid)) if str(rid).isdigit() else None
-                        if r:
-                            ow[r] = P(view_channel=True, send_messages=True, read_message_history=True)
-                ch = await guild.create_text_channel(a["name"], topic=a["topic"] or None, overwrites=ow, reason="Помощник настройки")
-                made[a["name"]] = str(ch.id)
-                cur = list((await db.settings(guild.id)).get("_setup_created") or [])
-                cur.append({"id": str(ch.id), "name": a["name"], "kind": "channel"})
-                await db.set_setting(guild.id, "_setup_created", cur)
-                out.append({"ok": True, "text": describe(a)})
+            if a["type"] in SERVER_KEYS:
+                if a["type"] == "create_channel":
+                    ex = discord.utils.find(lambda c: _norm_name(c.name) == a["name"] and not isinstance(c, discord.CategoryChannel), guild.channels)
+                    if ex:
+                        made[a["name"]] = str(ex.id)
+                        out.append({"ok": True, "text": f"Канал «{a['name']}» уже есть — использую его"})
+                        continue
+                out.append({"ok": True, "text": await do_server(guild, db, a, made)})
                 continue
             if a["type"] == "set_setting":
                 patch = normalize_settings({a["key"]: a["value"]})
@@ -197,8 +383,10 @@ async def apply(bot, guild: discord.Guild, actions: list) -> list[dict]:
                     out.append({"ok": False, "text": f"Панель «{a['key']}»: {err}"})
                     continue
             out.append({"ok": True, "text": describe(a)})
+        except ValueError as e:
+            out.append({"ok": False, "text": f"{describe(a)} — {e}"})
         except discord.Forbidden:
-            out.append({"ok": False, "text": f"{describe(a)} — у бота нет права «Управление каналами»/«Управление ролями»"})
+            out.append({"ok": False, "text": f"{describe(a)} — у бота не хватает прав (дайте боту право «Администратор» и поставьте его роль выше остальных)"})
         except Exception as e:  # одно действие не должно ломать остальные
             log.exception("Ошибка действия помощника")
             out.append({"ok": False, "text": f"{describe(a)} — ошибка: {e}"})
@@ -206,7 +394,7 @@ async def apply(bot, guild: discord.Guild, actions: list) -> list[dict]:
 
 
 def with_text(actions: list) -> list:
-    return [{**a, "text": describe(a)} for a in actions]
+    return [{**a, "text": describe(a), "danger": is_danger(a)} for a in actions]
 
 
 # ---------------------------------------------------------------- блоки (без ИИ)
@@ -405,7 +593,16 @@ SYSTEM = """Ты — помощник по настройке Discord-бота �
  {"type":"set_setting","key":...,"value":...}
  {"type":"save_item","kind":"form|panel|ticket|position","key":"латиница_цифры_подчёркивание","data":{только нужные поля}}
  {"type":"delete_item","kind":...,"key":...}
- {"type":"create_channel","name":"запросы-роли","private":true,"allow_roles":[ID ролей, которые должны видеть канал]}
+  Управление сервером (участников указывай по ID или точному нику, роли и каналы — по ID или названию, только что созданные — "new:название"):
+ {"type":"create_role","name","color":"#RRGGBB","permissions":["имена прав discord.py, напр. view_channel, send_messages"],"hoist","mentionable"}
+ {"type":"edit_role","role",...те же поля...} {"type":"delete_role","role"}
+ {"type":"give_role","member","role"} {"type":"take_role","member","role"}
+ {"type":"create_category","name","private","allow_roles":[...]}
+ {"type":"create_channel","name","channel_type":"text|voice|forum","category":"название или ID","private","allow_roles":[...],"topic"}
+ {"type":"edit_channel","channel","name","topic","category","slowmode","nsfw"} {"type":"delete_channel","channel"}
+ {"type":"set_permissions","channel","role":"everyone или роль","allow":[права],"deny":[права]}
+ {"type":"send_message","channel","text"} {"type":"rename_member","member","nick"}
+ {"type":"timeout_member","member","minutes","reason"} {"type":"kick_member","member","reason"} {"type":"ban_member","member","reason"}
  {"type":"publish_panel","key":...}   (после создания или изменения панели, если известен канал)
 Правила:
 - Каналы и роли указывай по ID из списков ниже (поля типа channel/role/roles). Если подходящего канала или роли нет — не выдумывай ID: оставь поле пустым и скажи об этом в reply.
