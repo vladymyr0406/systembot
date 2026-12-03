@@ -80,6 +80,7 @@ SERVER_KEYS = {
     "create_role": {"name", "color", "permissions", "hoist", "mentionable"},
     "edit_role": {"role", "name", "color", "permissions", "hoist", "mentionable"},
     "delete_role": {"role"},
+    "move_role": {"role", "above", "below", "position", "top"},
     "give_role": {"member", "role"},
     "take_role": {"member", "role"},
     "create_category": {"name", "private", "allow_roles"},
@@ -185,6 +186,25 @@ async def do_server(guild, db, a: dict, made: dict) -> str:
         if a.get("permissions") is not None: kw["permissions"] = discord.Permissions(**{p: True for p in _perms(a["permissions"])})
         await r.edit(reason=reason, **kw)
         return f"Изменена роль «{r.name}»"
+    if t == "move_role":
+        r = _find_role(guild, a.get("role"))
+        if not r or r.is_default():
+            raise ValueError(f"роль «{a.get('role')}» не найдена")
+        top = guild.me.top_role.position - 1  # выше своей роли бот ставить не может
+        if a.get("top"):
+            want = top
+        elif a.get("above") or a.get("below"):
+            ref = _find_role(guild, a.get("above") or a.get("below"))
+            if not ref:
+                raise ValueError(f"роль «{a.get('above') or a.get('below')}» не найдена")
+            want = ref.position + 1 if a.get("above") else max(1, ref.position)
+        else:
+            want = int(a.get("position") or 1)
+        want = max(1, min(want, top))
+        await guild.edit_role_positions({r: want}, reason=reason)
+        if a.get("above") and ref.position >= r.position and want < top:  # Discord иногда сдвигает на одну позицию
+            await guild.edit_role_positions({r: want + 1}, reason=reason)
+        return f"Роль «{r.name}» перемещена" + (" (выше своей роли бот поставить не может — подняли на максимум)" if want == top and not a.get("top") else "")
     if t in ("give_role", "take_role"):
         m, r = _find_member(guild, a.get("member")), _find_role(guild, a.get("role"))
         if not m: raise ValueError(f"участник «{a.get('member')}» не найден (укажите ID или точный ник)")
@@ -278,9 +298,11 @@ def describe(a: dict) -> str:
         who = a.get("member") or a.get("role") or a.get("channel") or a.get("name") or ""
         extra = ""
         if a.get("role") and a.get("member"): extra = f" ← {a['role']}"
+        if t == "move_role":
+            extra = (f" выше «{a['above']}»" if a.get("above") else f" ниже «{a['below']}»" if a.get("below") else " на самый верх" if a.get("top") else f" на позицию {a.get('position')}")
         if a.get("name") and t == "edit_role": extra = f" → «{a['name']}»"
         if a.get("text"): extra = f": {str(a['text'])[:60]}"
-        label = {"create_role": "Создать роль", "edit_role": "Изменить роль", "delete_role": "Удалить роль", "give_role": "Выдать роль",
+        label = {"create_role": "Создать роль", "edit_role": "Изменить роль", "delete_role": "Удалить роль", "move_role": "Переместить роль", "give_role": "Выдать роль",
                  "take_role": "Снять роль", "create_category": "Создать категорию", "edit_channel": "Изменить канал",
                  "set_permissions": "Права доступа", "delete_channel": "Удалить канал", "send_message": "Написать в канал",
                  "rename_member": "Сменить ник", "timeout_member": "Мут", "kick_member": "Исключить", "ban_member": "Забанить"}[t]
@@ -596,6 +618,7 @@ SYSTEM = """Ты — помощник по настройке Discord-бота �
   Управление сервером (участников указывай по ID или точному нику, роли и каналы — по ID или названию, только что созданные — "new:название"):
  {"type":"create_role","name","color":"#RRGGBB","permissions":["имена прав discord.py, напр. view_channel, send_messages"],"hoist","mentionable"}
  {"type":"edit_role","role",...те же поля...} {"type":"delete_role","role"}
+ {"type":"move_role","role","above":"роль, над которой поставить" | "below":"роль, под которой" | "top":true | "position":число}
  {"type":"give_role","member","role"} {"type":"take_role","member","role"}
  {"type":"create_category","name","private","allow_roles":[...]}
  {"type":"create_channel","name","channel_type":"text|voice|forum","category":"название или ID","private","allow_roles":[...],"topic"}
