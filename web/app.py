@@ -274,7 +274,25 @@ def create_app(bot) -> FastAPI:
 
     @app.get("/api/g/{gid}/assistant")
     async def ai_info(gid: int, g: discord.Guild = Depends(guild_ctx)):
-        return {"ai": bool(assistant.api_keys()), "recipes": assistant.RECIPES}
+        ch = (await bot.db.settings(g.id)).get("_ai_choice") or {}
+        return {"ai": bool(assistant.api_keys()), "recipes": assistant.RECIPES, "keys": assistant.keys_info(),
+                "models": assistant.MODEL_CHOICES, "choice": {"key": ch.get("key"), "model": ch.get("model") or ""}}
+
+    @app.post("/api/g/{gid}/assistant/choice")
+    async def ai_choice(gid: int, request: Request, g: discord.Guild = Depends(guild_ctx)):
+        b = await request.json()
+        n = len(assistant.api_keys())
+        k = b.get("key")
+        k = int(k) if str(k).isdigit() and int(k) < n else None
+        m = b.get("model") if b.get("model") in [x[0] for x in assistant.MODEL_CHOICES] else ""
+        await bot.db.set_setting(g.id, "_ai_choice", {"key": k, "model": m})
+        return {"ok": True}
+
+    @app.post("/api/g/{gid}/assistant/check")
+    async def ai_check(gid: int, g: discord.Guild = Depends(guild_ctx)):
+        if not assistant.api_keys():
+            raise HTTPException(503, "Ключи Gemini не заданы")
+        return {"keys": await assistant.check_keys((((await bot.db.settings(g.id)).get("_ai_choice") or {}).get("model")) or None)}
 
     @app.post("/api/g/{gid}/assistant/plan")
     async def ai_plan(gid: int, request: Request, sess: dict = Depends(current_session), g: discord.Guild = Depends(guild_ctx)):
@@ -287,7 +305,8 @@ def create_app(bot) -> FastAPI:
             raise HTTPException(429, "Слишком часто — подождите минуту")
         ai_hits[sess["uid"]] = hits + [time.time()]
         try:
-            res = await assistant.ask(prompt, await assistant.server_context(bot, g), b.get("history"))
+            ch = (await bot.db.settings(g.id)).get("_ai_choice") or {}
+            res = await assistant.ask(prompt, await assistant.server_context(bot, g), b.get("history"), ch.get("key"), ch.get("model") or None)
         except assistant.AIError as e:
             raise HTTPException(503, str(e))
         acts, notes = assistant.validate(g, res.get("actions") if isinstance(res, dict) else [])

@@ -429,8 +429,55 @@ async def _list_models(client, key) -> list[str]:
     return stable + sorted([n for n in good if "preview" in n], reverse=True)
 
 
-async def ask(prompt: str, context: str, history: list | None = None) -> dict:
+MODEL_CHOICES = [["", "Авто (пробует по очереди)"], ["gemini-flash-latest", "gemini-flash-latest"], ["gemini-2.5-flash", "gemini-2.5-flash"],
+                 ["gemini-flash-lite-latest", "gemini-flash-lite-latest (легче, реже перегружена)"], ["gemini-2.5-flash-lite", "gemini-2.5-flash-lite"]]
+DEFAULT_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"]
+
+
+def keys_info() -> list[dict]:
+    now = time.time()
+    out = []
+    for i, k in enumerate(api_keys()):
+        inf = _state.setdefault("info", {}).get(k) or {}
+        out.append({"i": i, "tail": "…" + k[-5:], "cooldown": max(0, int(_state["bad"].get(k, 0) - now)),
+                    "ok": inf.get("ok"), "msg": inf.get("msg", ""), "at": inf.get("at")})
+    return out
+
+
+def _note(key, ok, msg=""):
+    _state.setdefault("info", {})[key] = {"ok": ok, "msg": msg[:200], "at": int(time.time())}
+
+
+async def check_keys(model: str | None = None) -> list[dict]:
+    """Проверка каждого ключа маленьким запросом — чтобы видеть, какой живой и почему нет."""
+    body = {"contents": [{"role": "user", "parts": [{"text": "Ответь одним словом: ок"}]}]}
+    async with httpx.AsyncClient(timeout=40) as c:
+        for key in api_keys():
+            ok, msg = False, ""
+            for m in ([model] if model else DEFAULT_MODELS):
+                try:
+                    r = await c.post(f"{_API}/models/{m}:generateContent", json=body, headers={"x-goog-api-key": key})
+                except httpx.HTTPError as e:
+                    msg = f"нет связи ({type(e).__name__})"
+                    break
+                if r.status_code == 200:
+                    ok, msg = True, f"работает ({m})"
+                    _state["bad"].pop(key, None)
+                    break
+                try:
+                    msg = f"{r.status_code}: {r.json().get('error', {}).get('message', '')[:120]}"
+                except ValueError:
+                    msg = str(r.status_code)
+                if r.status_code in (400, 401, 403):
+                    break
+            _note(key, ok, msg)
+    return keys_info()
+
+
+async def ask(prompt: str, context: str, history: list | None = None, key_index: int | None = None, model: str | None = None) -> dict:
     keys = api_keys()
+    if key_index is not None and 0 <= key_index < len(keys):
+        keys = [keys[key_index]]  # ключ выбран вручную — используем только его
     if not keys:
         raise AIError("Ключ Gemini не задан. Добавьте переменную GEMINI_API_KEYS на хостинге — а пока можно пользоваться блоками ниже.")
     contents = []
@@ -447,9 +494,9 @@ async def ask(prompt: str, context: str, history: list | None = None) -> dict:
         if attempt:
             await asyncio.sleep(3)
         for key in keys:
-            if _state["bad"].get(key, 0) > time.time():
+            if len(keys) > 1 and _state["bad"].get(key, 0) > time.time():
                 continue
-            models = [os.getenv("GEMINI_MODEL") or "gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"]
+            models = [model] if model else [os.getenv("GEMINI_MODEL") or DEFAULT_MODELS[0]] + DEFAULT_MODELS[1:]
             tried, n429 = set(), 0
             while models:
                 model = models.pop(0)
@@ -464,7 +511,9 @@ async def ask(prompt: str, context: str, history: list | None = None) -> dict:
                 if r.status_code == 200:
                     try:
                         text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        return json.loads(text)
+                        res = json.loads(text)
+                        _note(key, True, f"работает ({model})")
+                        return res
                     except (KeyError, IndexError, ValueError):
                         last = "Gemini вернул ответ в неожиданном виде — попробуйте переформулировать"
                         break
@@ -474,6 +523,7 @@ async def ask(prompt: str, context: str, history: list | None = None) -> dict:
                 except ValueError:
                     pass
                 last = f"Gemini {r.status_code}: {msg[:160]}"
+                _note(key, False, last)
                 if r.status_code == 404 and _state["models"] is None:  # имени модели нет — спросим список
                     _state["models"] = await _list_models(c, key)
                     models += _state["models"][:3]

@@ -532,7 +532,28 @@ async function viewAssistant(main) {
     e.target.disabled = false; e.target.textContent = 'Составить план';
   } }, 'Составить план');
 
-  const aiBox = h('div', { class: 'fields' },
+  const keyBox = h('div', { class: 'field' });
+  const drawKeys = (keys, choice) => {
+    const ks = h('select', {}, h('option', { value: '' }, 'Авто — по очереди, пока один не ответит'),
+      keys.map(k => h('option', { value: String(k.i) }, `Ключ ${k.i + 1} (${k.tail})`)));
+    ks.value = choice.key == null ? '' : String(choice.key);
+    const ms = h('select', {}, info.models.map(([v, l]) => h('option', { value: v }, l)));
+    ms.value = choice.model || '';
+    const save = async () => { try { await api(G('/assistant/choice'), { method: 'POST', body: { key: ks.value, model: ms.value } }); toast('Сохранено'); } catch (er) { toast(er.message, true); } };
+    ks.addEventListener('change', save); ms.addEventListener('change', save);
+    const list = h('div', { class: 'hint', style: 'margin-top:8px' }, keys.map(k => h('div', {},
+      `Ключ ${k.i + 1} (${k.tail}): ` + (k.ok == null ? 'ещё не проверялся' : (k.ok ? '✅ ' : '❌ ') + k.msg) + (k.cooldown ? ` · отдыхает ещё ${k.cooldown} с` : ''))));
+    const chk = h('button', { class: 'btn', onclick: async e => {
+      e.target.disabled = true; e.target.textContent = 'Проверяю…';
+      try { const r = await api(G('/assistant/check'), { method: 'POST' }); drawKeys(r.keys, { key: ks.value === '' ? null : +ks.value, model: ms.value }); }
+      catch (er) { toast(er.message, true); e.target.disabled = false; e.target.textContent = 'Проверить ключи'; }
+    } }, 'Проверить ключи');
+    keyBox.replaceChildren(h('label', { class: 'l' }, 'Ключ Gemini'), ks, h('label', { class: 'l', style: 'margin-top:10px' }, 'Модель'), ms, list,
+      h('div', { style: 'margin-top:10px' }, chk));
+  };
+  if (info.ai) drawKeys(info.keys, info.choice);
+
+  const aiBox = h('div', { class: 'fields' }, info.ai && keyBox,
     h('div', { class: 'field' }, h('label', { class: 'l' }, 'Что нужно сделать?'), ta),
     info.ai ? h('div', {}, ask)
       : h('div', { class: 'hint' }, 'Ключ Gemini не подключён. На хостинге добавьте переменную GEMINI_API_KEYS (ключи через запятую) и перезапустите бота. Пока можно пользоваться блоками ниже.'));
