@@ -6,7 +6,7 @@ import sys
 import discord
 from discord.ext import commands
 
-from . import config
+from . import config, maintenance
 from .backup import restore_if_missing
 from .db import DB
 from .schema import COMMAND_MODULE, MODULE_NAME
@@ -27,6 +27,11 @@ class RPTree(discord.app_commands.CommandTree):
         if not cmd or not interaction.guild_id:
             return True
         root = cmd.root_parent.name if getattr(cmd, "root_parent", None) else cmd.name
+        if root not in maintenance.EXEMPT:
+            ms = await interaction.client.db.settings(interaction.guild_id)
+            if maintenance.blocked(ms, interaction.user):
+                await interaction.response.send_message(maintenance.notice(ms), ephemeral=True)
+                raise ModuleDisabled()
         mod = COMMAND_MODULE.get(root)
         if not mod:
             return True
@@ -85,7 +90,7 @@ class RPBot(commands.Bot):
     async def on_ready(self):
         for g in self.guilds:
             await self.db.ensure_seed(g.id)
-        await self.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="за порядком • /help"))
+        await maintenance.refresh_presence(self)
         log.info("Запущен как %s, серверов: %s", self.user, len(self.guilds))
 
     async def on_guild_join(self, guild):

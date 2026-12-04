@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 from bot import config
-from bot import assistant, autosetup, flows
+from bot import assistant, autosetup, flows, maintenance
 from bot.assistant import post_process
 from bot.cogs.news import build_payload, post_news
 from bot.cogs.panels import publish_panel
@@ -219,8 +219,13 @@ def create_app(bot) -> FastAPI:
                     re.compile(patch[key])
                 except re.error as e:
                     raise HTTPException(400, f"Неверное регулярное выражение ({key}): {e}")
+        was = (await bot.db.settings(g.id)).get("maintenance_on")
         for k, v in patch.items():
             await bot.db.set_setting(g.id, k, v)
+        if "maintenance_on" in patch and bool(patch["maintenance_on"]) != bool(was):
+            await maintenance.apply(bot, g, bool(patch["maintenance_on"]))
+        elif any(k.startswith("maintenance_") for k in patch):
+            await maintenance.refresh_presence(bot)
         cog = bot.get_cog("HR")
         if cog and "roster_channel" in patch:
             await cog.refresh_roster(g)

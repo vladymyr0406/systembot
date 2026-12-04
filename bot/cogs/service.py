@@ -48,6 +48,8 @@ async def collect_status(bot, guild: discord.Guild) -> dict:
     from .music import voice_report
     for ok, text in voice_report():
         add(ok, text, None)
+    if s.get("maintenance_on"):
+        checks.insert(0, {"ok": False, "text": "🛠 Включён режим технических работ — участникам кнопки и команды недоступны", "route": "#/s/maintenance"})
     return {"modules": modules, "checks": checks}
 
 
@@ -123,6 +125,22 @@ class Service(commands.Cog):
         e.add_field(name="Веб-панель", value=config.BASE_URL, inline=False)
         e.set_footer(text="Включать и выключать модули: /setting → Модули или веб-панель")
         await interaction.followup.send(embed=e, ephemeral=True)
+
+    @app_commands.command(name="maintenance", description="Включить или выключить режим технических работ")
+    @app_commands.describe(on="Включить (да) или выключить (нет)", until="Когда закончим, например: до 18:00 МСК", text="Сообщение участникам (необязательно)")
+    @app_commands.guild_only()
+    @staff_only()
+    async def maintenance_cmd(self, interaction: discord.Interaction, on: bool, until: str | None = None, text: str | None = None):
+        from .. import maintenance
+        gid = interaction.guild_id
+        await self.bot.db.set_setting(gid, "maintenance_on", on)
+        if on:
+            if until is not None:
+                await self.bot.db.set_setting(gid, "maintenance_until", until[:100])
+            if text:
+                await self.bot.db.set_setting(gid, "maintenance_text", text[:1000])
+        await interaction.response.send_message("🛠 Режим технических работ " + ("включён." if on else "выключен."), ephemeral=True)
+        await maintenance.apply(self.bot, interaction.guild, on)
 
     @app_commands.command(name="backup", description="Сделать резервную копию базы сейчас (только владелец бота)")
     async def backup(self, interaction: discord.Interaction):

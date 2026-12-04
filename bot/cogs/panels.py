@@ -4,6 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from .. import maintenance
 from ..schema import ACTION_MODULE, MODULE_NAME
 from ..util import make_embed, parse_color, staff_only, to_int
 
@@ -17,6 +18,9 @@ async def dispatch(interaction: discord.Interaction, action: str):
     if not interaction.guild:
         return await interaction.response.send_message("Только на сервере.", ephemeral=True)
     await bot.db.ensure_seed(interaction.guild_id)
+    ms = await bot.db.settings(interaction.guild_id)
+    if maintenance.blocked(ms, interaction.user):
+        return await interaction.response.send_message(maintenance.notice(ms), ephemeral=True)
     mod = ACTION_MODULE.get(kind)
     if mod and not (await bot.db.settings(interaction.guild_id)).get(mod, True):
         return await interaction.response.send_message(f"Модуль «{MODULE_NAME[mod]}» отключён администрацией.", ephemeral=True)
