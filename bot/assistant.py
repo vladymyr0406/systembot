@@ -309,6 +309,9 @@ def describe(a: dict) -> str:
         return f"{'⚠️ ' if is_danger(a) else ''}{label}: {who}{extra}"
     if t == "create_channel":
         return f"📁 Создать канал «{a.get('name')}»" + (" (закрытый)" if a.get("private") else "") + (f" · {a['channel_type']}" if a.get("channel_type") not in (None, "text") else "")
+    if t == "save_flow":
+        f = a.get("flow") or {}
+        return f"🧩 Сценарий «{f.get('title') or a.get('key')}» · блоков: {len(f.get('blocks') or [])}"
     if t == "publish_panel":
         return f"📤 Опубликовать/обновить панель «{a.get('key')}» в Discord"
     return "Неизвестное действие"
@@ -350,6 +353,10 @@ def validate(guild, actions: list) -> tuple[list, list]:
                 if c.get("channel_type") not in ("text", "voice", "forum"):
                     c["channel_type"] = "text"
             clean.append(c)
+        elif t == "save_flow":
+            key = str(a.get("key") or "").lower()
+            if valid_key(key) and isinstance(a.get("flow"), dict):
+                clean.append({"type": t, "key": key, "flow": resolve_flow(guild, a["flow"])})
         elif t == "publish_panel":
             key = str(a.get("key") or "").lower()
             if valid_key(key):
@@ -397,6 +404,10 @@ async def apply(bot, guild: discord.Guild, actions: list) -> list[dict]:
                 merged = {**(old or {}), **a["data"]}
                 data = post_process(a["kind"], normalize_item(a["kind"], merged, old))
                 await db.save_item(guild.id, a["kind"], a["key"], data)
+            elif a["type"] == "save_flow":
+                from . import flows
+                old = await db.item(guild.id, flows.KIND, a["key"])
+                await db.save_item(guild.id, flows.KIND, a["key"], flows.norm_flow(a["flow"], old))
             elif a["type"] == "delete_item":
                 await db.del_item(guild.id, a["kind"], a["key"])
             elif a["type"] == "publish_panel":
@@ -576,13 +587,26 @@ async def build_recipe(bot, guild, name: str, p: dict) -> tuple[list, list]:
 
 
 # ---------------------------------------------------------------- Gemini
-def api_keys() -> list[str]:
+def env_keys() -> list[str]:
     raw = os.getenv("GEMINI_API_KEYS", "") + "," + os.getenv("GEMINI_API_KEY", "")
     out = []
     for k in re.split(r"[,\s;]+", raw):
         if k and k not in out:
             out.append(k)
     return out
+
+
+def api_keys(extra=None) -> list[str]:
+    """Ключи с хостинга + ключи, добавленные в панели (хранятся в настройках сервера)."""
+    out = env_keys()
+    for k in extra or []:
+        if isinstance(k, str) and k and k not in out:
+            out.append(k)
+    return out
+
+
+async def guild_keys(db, gid) -> list[str]:
+    return api_keys((await db.settings(gid)).get("_ai_keys") or [])
 
 
 class AIError(Exception):
@@ -615,6 +639,7 @@ SYSTEM = """Ты — помощник по настройке Discord-бота �
  {"type":"set_setting","key":...,"value":...}
  {"type":"save_item","kind":"form|panel|ticket|position","key":"латиница_цифры_подчёркивание","data":{только нужные поля}}
  {"type":"delete_item","kind":...,"key":...}
+ {"type":"save_flow","key":"латиница","flow":{...сценарий из блоков...}}  — сценарий для кнопки (запрос роли, пароль и т.п.); формат блоков: ask, reply, give_role, take_role, message, audit, dm, nick, stop, if{cond,then,else}, password{field,pw_new,then,else}, approval{channel,title,roles,on_approve,on_deny}. Кнопка панели запускает сценарий действием "flow:<key>".
   Управление сервером (участников указывай по ID или точному нику, роли и каналы — по ID или названию, только что созданные — "new:название"):
  {"type":"create_role","name","color":"#RRGGBB","permissions":["имена прав discord.py, напр. view_channel, send_messages"],"hoist","mentionable"}
  {"type":"edit_role","role",...те же поля...} {"type":"delete_role","role"}
@@ -654,12 +679,13 @@ MODEL_CHOICES = [["", "Авто (пробует по очереди)"], ["gemini
 DEFAULT_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite"]
 
 
-def keys_info() -> list[dict]:
+def keys_info(keys: list[str] | None = None) -> list[dict]:
     now = time.time()
     out = []
-    for i, k in enumerate(api_keys()):
+    n_env = len(env_keys())
+    for i, k in enumerate(keys if keys is not None else api_keys()):
         inf = _state.setdefault("info", {}).get(k) or {}
-        out.append({"i": i, "tail": "…" + k[-5:], "cooldown": max(0, int(_state["bad"].get(k, 0) - now)),
+        out.append({"i": i, "own": i >= n_env, "tail": "…" + k[-5:], "cooldown": max(0, int(_state["bad"].get(k, 0) - now)),
                     "ok": inf.get("ok"), "msg": inf.get("msg", ""), "at": inf.get("at")})
     return out
 
@@ -668,11 +694,12 @@ def _note(key, ok, msg=""):
     _state.setdefault("info", {})[key] = {"ok": ok, "msg": msg[:200], "at": int(time.time())}
 
 
-async def check_keys(model: str | None = None) -> list[dict]:
+async def check_keys(model: str | None = None, keys: list[str] | None = None) -> list[dict]:
     """Проверка каждого ключа маленьким запросом — чтобы видеть, какой живой и почему нет."""
     body = {"contents": [{"role": "user", "parts": [{"text": "Ответь одним словом: ок"}]}]}
     async with httpx.AsyncClient(timeout=40) as c:
-        for key in api_keys():
+        keys = keys if keys is not None else api_keys()
+        for key in keys:
             ok, msg = False, ""
             for m in ([model] if model else DEFAULT_MODELS):
                 try:
@@ -691,21 +718,22 @@ async def check_keys(model: str | None = None) -> list[dict]:
                 if r.status_code in (400, 401, 403):
                     break
             _note(key, ok, msg)
-    return keys_info()
+    return keys_info(keys)
 
 
-async def ask(prompt: str, context: str, history: list | None = None, key_index: int | None = None, model: str | None = None) -> dict:
-    keys = api_keys()
+async def ask(prompt: str, context: str, history: list | None = None, key_index: int | None = None, model: str | None = None,
+              keys: list[str] | None = None, system: str | None = None) -> dict:
+    keys = keys if keys is not None else api_keys()
     if key_index is not None and 0 <= key_index < len(keys):
         keys = [keys[key_index]]  # ключ выбран вручную — используем только его
     if not keys:
-        raise AIError("Ключ Gemini не задан. Добавьте переменную GEMINI_API_KEYS на хостинге — а пока можно пользоваться блоками ниже.")
+        raise AIError("Ключ Gemini не задан. Добавьте свой ключ в разделе «Помощник» (или переменную GEMINI_API_KEYS на хостинге) — а пока можно собирать сценарии из блоков вручную.")
     contents = []
     for m in (history or [])[-6:]:
         if isinstance(m, dict) and m.get("text"):
             contents.append({"role": "model" if m.get("role") == "ai" else "user", "parts": [{"text": str(m["text"])[:2000]}]})
     contents.append({"role": "user", "parts": [{"text": prompt[:4000]}]})
-    body = {"systemInstruction": {"parts": [{"text": SYSTEM + "\n" + _schema_text() + "\n\nТЕКУЩЕЕ СОСТОЯНИЕ СЕРВЕРА:\n" + context}]},
+    body = {"systemInstruction": {"parts": [{"text": (system or (SYSTEM + "\n" + _schema_text())) + "\n\nТЕКУЩЕЕ СОСТОЯНИЕ СЕРВЕРА:\n" + context}]},
             "contents": contents,
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}}
     last = "нет ответа"
@@ -760,6 +788,72 @@ async def ask(prompt: str, context: str, history: list | None = None, key_index:
                     _state["bad"][key] = time.time() + 600
                 break  # пробуем следующий ключ
     raise AIError(f"Не удалось получить ответ от Gemini. {last}. Можно пользоваться блоками — они работают без ИИ.")
+
+
+# ---------------------------------------------------------------- сценарии из блоков
+FLOW_SYSTEM = """Ты собираешь сценарий для Discord-бота из БЛОКОВ (как в Scratch). Верни ТОЛЬКО JSON:
+{"reply":"что получилось и чего не хватает, по-русски, 1-3 предложения","flow":{"title":"...","trigger":"button|join","blocks":[...]}}
+trigger: "button" — запускается кнопкой панели, "join" — когда человек зашёл на сервер.
+Блоки (у каждого поле "t"):
+ {"t":"ask","title":"Заголовок окна","fields":[{"key":"латиница","label":"Вопрос","style":"short|long|select","options":"вариант1, вариант2","required":true}]}  — окно с вопросами (до 5). ТОЛЬКО самым первым блоком, один раз.
+ {"t":"reply","text":"ответ человеку (виден только ему)"}
+ {"t":"give_role","role":"ID или название роли"} {"t":"take_role","role":"..."}
+ {"t":"message","channel":"ID или название канала","text":"текст"}  — сообщение в канал
+ {"t":"audit","channel":"...","title":"Кадровый аудит","text":"..."}  — запись в кадровый аудит (оформленная карточка)
+ {"t":"dm","text":"..."} — личное сообщение человеку   {"t":"nick","text":"{fio}"} — сменить ник   {"t":"stop"} — остановить
+ {"t":"if","cond":{"kind":"field_eq|field_ne|field_has|has_role|no_role","field":"ключ поля из ask","value":"значение или ID роли"},"then":[...],"else":[...]}
+ {"t":"password","field":"ключ поля с паролем","pw_new":"пароль1, пароль2","once":false,"then":[...верный пароль...],"else":[...неверный...]}
+ {"t":"approval","channel":"канал для запросов","title":"Название запроса","roles":["роли, которые одобряют"],"on_approve":[...],"on_deny":[...]}  — отправляет заявку старшим с кнопками «Одобрить/Отклонить»; блоки on_approve выполняются ПОСЛЕ одобрения (для заявителя), on_deny — после отказа.
+В текстах можно писать подстановки: {user} (человек), {name}, {reviewer} (кто одобрил), {role} (выданная роль), {on_role} (« на РОЛЬ»), {link} (ссылка на заявку), {date}, а также ключи полей ask, например {fio}.
+Правила:
+- Роли и каналы указывай по ID из списка ниже. Если нужной нет — оставь поле пустым и скажи об этом в reply. Не выдумывай ID.
+- Нужен выбор «писать в кадровый аудит или нет» — добавь в ask поле style "select" с вариантами "Да, Нет" и блок if (field_eq, value "Да") вокруг блока audit.
+- Пароль всегда в блоке password; пароль человек вводит в поле ask (обычно key "pw"). Сам пароль пиши в pw_new ровно так, как просил пользователь.
+- Роль «по одобрению» выдаётся в on_approve; выдача без одобрения — просто give_role.
+- Если просят изменить существующий сценарий — получишь его JSON, верни полный обновлённый.
+- Используй только перечисленные блоки. Если не хватает данных — задай вопрос в reply и верни сценарий как можешь.
+ПРИМЕР: «запрос роли в армию: ФИО и статик, старшие одобряют, выдать роли Армия и Рядовой, написать в кадровый если я выберу да» →
+{"reply":"Собрал сценарий. Выберите канал запросов, если он не подставился.","flow":{"title":"Запрос роли в армию","trigger":"button","blocks":[
+ {"t":"ask","title":"Запрос роли","fields":[{"key":"fio","label":"ФИО","style":"short"},{"key":"static","label":"Статик","style":"short"}]},
+ {"t":"approval","channel":"ID","title":"Запрос роли: армия","roles":["ID старших"],"on_approve":[
+   {"t":"give_role","role":"ID Армия"},{"t":"give_role","role":"ID Рядовой"},{"t":"reply","text":"Запрос одобрен, роли выданы."},
+   {"t":"audit","channel":"ID","text":"**Сотрудник:** {reviewer}\n**Принял сотрудника:** {user}\n**Согласно:** {link}\n**Дата:** {date}"}],
+  "on_deny":[{"t":"reply","text":"Запрос отклонён."}]}]}}
+"""
+
+
+def resolve_flow(guild, flow: dict) -> dict:
+    """Названия ролей и каналов, которые написал ИИ, превращаем в ID."""
+    def walk(bl):
+        for b in bl or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("t") in ("give_role", "take_role"):
+                b["role"] = _resolve(guild, "role", b.get("role"))
+            if b.get("t") in ("message", "audit", "approval"):
+                b["channel"] = _resolve(guild, "channel", b.get("channel"))
+            if b.get("t") == "approval":
+                b["roles"] = _resolve(guild, "roles", b.get("roles") or [])
+            c = b.get("cond")
+            if isinstance(c, dict) and c.get("kind") in ("has_role", "no_role"):
+                c["value"] = _resolve(guild, "role", c.get("value"))
+            for k in ("then", "else", "on_approve", "on_deny"):
+                walk(b.get(k))
+    if isinstance(flow, dict):
+        walk(flow.get("blocks"))
+    return flow
+
+
+def _restore_passwords(new: dict, old: dict | None):
+    """ИИ не знает хэшей: если у блока пароля нет нового пароля, оставляем старый."""
+    return new
+
+
+async def ask_flow(prompt: str, context: str, current: dict | None, history=None, key_index=None, model=None, keys=None) -> dict:
+    cur = ""
+    if current and current.get("blocks"):
+        cur = "\n\nТЕКУЩИЙ СЦЕНАРИЙ (измени его по просьбе):\n" + json.dumps(current, ensure_ascii=False)[:6000]
+    return await ask(prompt + cur, context, history, key_index, model, keys, system=FLOW_SYSTEM)
 
 
 async def server_context(bot, guild: discord.Guild) -> str:

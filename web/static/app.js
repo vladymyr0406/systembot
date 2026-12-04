@@ -101,17 +101,17 @@ function control(f, val) {
   }
   if (t === 'action') {
     const TYPES = [['', '— ничего не делает —'], ['form', 'Открыть форму'], ['ticket', 'Открыть тикет'], ['cab', 'Личный кабинет'],
-      ['file', 'Моё личное дело'], ['roster', 'Показать составы'], ['role', 'Выдать / снять роль'], ['reply', 'Ответить текстом'], ['url', 'Открыть ссылку']];
+      ['file', 'Моё личное дело'], ['roster', 'Показать составы'], ['flow', 'Запустить сценарий (блоки)'], ['role', 'Выдать / снять роль'], ['reply', 'Ответить текстом'], ['url', 'Открыть ссылку']];
     const [k0, ...r0] = String(val || '').split(':'); const arg0 = r0.join(':');
     const isUrl = /^https?:\/\//.test(val || '');
     const type = h('select', {}, TYPES.map(([v, l]) => h('option', { value: v }, l)));
-    const targets = { form: S.meta.forms || [], ticket: S.meta.tickets || [], role: S.meta.roles.map(r => ({ value: r.id, label: r.name })) };
+    const targets = { form: S.meta.forms || [], ticket: S.meta.tickets || [], flow: S.meta.flows || [], role: S.meta.roles.map(r => ({ value: r.id, label: r.name })) };
     const tsel = h('select', {}), url = h('input', { type: 'text', placeholder: 'https://…' });
     const hint = h('small', { class: 'hint' });
     const fill = (cur) => {
       const kind = type.value, list = targets[kind];
       tsel.classList.toggle('hidden', !list); url.classList.toggle('hidden', kind !== 'url');
-      hint.textContent = kind === 'reply' ? 'Текст ответа впишите в поле ниже.' : kind === 'form' && !(list || []).length ? 'Сначала создайте форму в разделе «Формы заявок».' : '';
+      hint.textContent = kind === 'reply' ? 'Текст ответа впишите в поле ниже.' : kind === 'form' && !(list || []).length ? 'Сначала создайте форму в разделе «Формы заявок».' : kind === 'flow' && !(list || []).length ? 'Сначала создайте сценарий в разделе «Сценарии (блоки)».' : '';
       if (list) {
         tsel.replaceChildren(...list.map(o => h('option', { value: o.value }, o.label)));
         if (cur && !list.some(o => o.value === cur)) tsel.append(h('option', { value: cur }, `(удалено) ${cur}`));
@@ -192,7 +192,7 @@ function nav() {
   return h('nav', { class: 'nav' },
     a('#/overview', '🏠', 'Обзор'),
     h('h4', {}, 'Настройки'), sch.map(g => a(`#/s/${g.group}`, g.icon, g.title)),
-    h('h4', {}, 'Конструктор'), Object.entries(ik).map(([k, v]) => a(`#/i/${k}`, v.icon, v.title)), a('#/news', '📰', 'Отправить новость'),
+    h('h4', {}, 'Конструктор'), Object.entries(ik).map(([k, v]) => a(`#/i/${k}`, v.icon, v.title)), a('#/flows', '🧩', 'Сценарии (блоки)'), a('#/news', '📰', 'Отправить новость'),
     h('h4', {}, 'Данные'), Object.entries(TBL).map(([k, v]) => a(`#/d/${k}`, v.icon, v.title)),
     h('h4', {}, 'Сервис'), a('#/ai', '🤖', 'Помощник'), a('#/setup', '🪄', 'Автонастройка каналов'), a('#/backup', '💾', 'Экспорт и импорт'));
 }
@@ -237,6 +237,8 @@ async function route() {
     else if (kind === 'news') await viewNews(main);
     else if (kind === 'setup') await viewSetup(main);
     else if (kind === 'ai') await viewAssistant(main);
+    else if (kind === 'flows') await viewFlows(main);
+    else if (kind === 'flow') await viewFlowEditor(main, a);
     else if (kind === 'backup') viewBackup(main);
     else await viewOverview(main);
   } catch (e) { main.append(h('p', { class: 'sub' }, 'Ошибка: ' + e.message)); }
@@ -543,22 +545,34 @@ async function viewAssistant(main) {
     const save = async () => { try { await api(G('/assistant/choice'), { method: 'POST', body: { key: ks.value, model: ms.value } }); toast('Сохранено'); } catch (er) { toast(er.message, true); } };
     ks.addEventListener('change', save); ms.addEventListener('change', save);
     const list = h('div', { class: 'hint', style: 'margin-top:8px' }, keys.map(k => h('div', {},
-      `Ключ ${k.i + 1} (${k.tail}): ` + (k.ok == null ? 'ещё не проверялся' : (k.ok ? '✅ ' : '❌ ') + k.msg) + (k.cooldown ? ` · отдыхает ещё ${k.cooldown} с` : ''))));
+      `Ключ ${k.i + 1} (${k.tail})${k.own ? ' — добавлен вами' : ' — с хостинга'}: ` + (k.ok == null ? 'ещё не проверялся' : (k.ok ? '✅ ' : '❌ ') + k.msg) + (k.cooldown ? ` · отдыхает ещё ${k.cooldown} с` : ''),
+      k.own && h('button', { class: 'btn', style: 'margin-left:8px;padding:1px 8px', onclick: async () => {
+        if (!confirm('Удалить этот ключ?')) return;
+        try { await api(G(`/assistant/keys/${k.i}`), { method: 'DELETE' }); location.reload(); } catch (er) { toast(er.message, true); } } }, 'Удалить'))));
+    const keyIn = h('input', { type: 'password', placeholder: 'Вставьте свой ключ Gemini (из aistudio.google.com/apikey)', autocomplete: 'off' });
+    const addKey = h('button', { class: 'btn', onclick: async e => {
+      if (!keyIn.value.trim()) return;
+      e.target.disabled = true;
+      try { const r = await api(G('/assistant/keys'), { method: 'POST', body: { key: keyIn.value.trim() } }); toast('Ключ добавлен: ' + r.status); location.reload(); }
+      catch (er) { toast(er.message, true); e.target.disabled = false; }
+    } }, 'Добавить ключ');
     const chk = h('button', { class: 'btn', onclick: async e => {
       e.target.disabled = true; e.target.textContent = 'Проверяю…';
       try { const r = await api(G('/assistant/check'), { method: 'POST' }); drawKeys(r.keys, { key: ks.value === '' ? null : +ks.value, model: ms.value }); }
       catch (er) { toast(er.message, true); e.target.disabled = false; e.target.textContent = 'Проверить ключи'; }
     } }, 'Проверить ключи');
     keyBox.replaceChildren(h('label', { class: 'l' }, 'Ключ Gemini'), ks, h('label', { class: 'l', style: 'margin-top:10px' }, 'Модель'), ms, list,
-      h('div', { style: 'margin-top:10px' }, chk));
+      h('div', { style: 'margin-top:10px' }, chk),
+      h('label', { class: 'l', style: 'margin-top:14px' }, 'Добавить свой ключ'), h('div', { style: 'display:flex;gap:8px' }, keyIn, addKey),
+      h('small', { class: 'hint' }, 'Ключ хранится на сервере бота и в панели показывается только последними символами.'));
   };
-  if (info.ai) drawKeys(info.keys, info.choice);
+  drawKeys(info.keys, info.choice);
 
   const aiBox = h('div', { class: 'fields' }, info.ai && keyBox,
     h('div', { class: 'field' }, h('label', { class: 'l' }, 'Что нужно сделать?'), ta),
     info.ai ? h('div', {}, ask)
-      : h('div', { class: 'hint' }, 'Ключ Gemini не подключён. На хостинге добавьте переменную GEMINI_API_KEYS (ключи через запятую) и перезапустите бота. Пока можно пользоваться блоками ниже.'));
-  if (!info.ai) { ta.disabled = true; }
+      : h('div', { class: 'hint' }, 'Ключ Gemini не подключён. Добавьте свой ключ выше — или соберите сценарий вручную в разделе «Сценарии (блоки)».'));
+
 
   const blocks = info.recipes.map(rc => {
     const form = buildForm(rc.fields, {});

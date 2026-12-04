@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 from bot import config
-from bot import assistant, autosetup
+from bot import assistant, autosetup, flows
 from bot.assistant import post_process
 from bot.cogs.news import build_payload, post_news
 from bot.cogs.panels import publish_panel
@@ -169,9 +169,12 @@ def create_app(bot) -> FastAPI:
         tickets = await bot.db.items(g.id, "ticket")
         actions = [{"value": f"form:{k}", "label": f"Форма: {v.get('title', k)}"} for k, v in forms.items()]
         actions += [{"value": f"ticket:{k}", "label": f"Тикет: {v.get('name', k)}"} for k, v in tickets.items()]
+        flow_items = await bot.db.items(g.id, flows.KIND)
+        actions += [{"value": f"flow:{k}", "label": f"Сценарий: {v.get('title', k)}"} for k, v in flow_items.items()]
         actions += [{"value": "cab:home", "label": "Личный кабинет"}, {"value": "file:me", "label": "Моё личное дело"},
                     {"value": "roster:show", "label": "Показать составы"}]
-        return {"forms": [{"value": k, "label": v.get("title") or k} for k, v in forms.items()],
+        return {"flows": [{"value": k, "label": v.get("title") or k} for k, v in flow_items.items()],
+                "forms": [{"value": k, "label": v.get("title") or k} for k, v in forms.items()],
                 "tickets": [{"value": k, "label": v.get("name") or k} for k, v in tickets.items()],
                 "channels": chans, "roles": roles, "settings_schema": SETTINGS_SCHEMA, "item_schemas": ITEM_SCHEMAS,
                 "actions": actions, "guild": {"id": str(g.id), "name": g.name, "icon": g.icon.url if g.icon else None}}
@@ -274,14 +277,41 @@ def create_app(bot) -> FastAPI:
 
     @app.get("/api/g/{gid}/assistant")
     async def ai_info(gid: int, g: discord.Guild = Depends(guild_ctx)):
+        keys = await assistant.guild_keys(bot.db, g.id)
         ch = (await bot.db.settings(g.id)).get("_ai_choice") or {}
-        return {"ai": bool(assistant.api_keys()), "recipes": assistant.RECIPES, "keys": assistant.keys_info(),
+        return {"ai": bool(keys), "recipes": assistant.RECIPES, "keys": assistant.keys_info(keys),
                 "models": assistant.MODEL_CHOICES, "choice": {"key": ch.get("key"), "model": ch.get("model") or ""}}
+
+    @app.post("/api/g/{gid}/assistant/keys")
+    async def ai_key_add(gid: int, request: Request, g: discord.Guild = Depends(guild_ctx)):
+        key = str((await request.json()).get("key") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]{20,250}", key):
+            raise HTTPException(400, "Это не похоже на ключ Gemini. Скопируйте его целиком из Google AI Studio.")
+        info = (await assistant.check_keys(None, [key]))[0]
+        if info["ok"] is False and info["msg"][:3] in ("400", "401", "403"):
+            raise HTTPException(400, f"Google не принял ключ ({info['msg']})")
+        own = list((await bot.db.settings(g.id)).get("_ai_keys") or [])
+        if key not in own and key not in assistant.env_keys():
+            own.append(key)
+            await bot.db.set_setting(g.id, "_ai_keys", own)
+        return {"ok": True, "status": info["msg"]}
+
+    @app.delete("/api/g/{gid}/assistant/keys/{idx}")
+    async def ai_key_del(gid: int, idx: int, g: discord.Guild = Depends(guild_ctx)):
+        n_env = len(assistant.env_keys())
+        own = list((await bot.db.settings(g.id)).get("_ai_keys") or [])
+        i = idx - n_env
+        if i < 0 or i >= len(own):
+            raise HTTPException(400, "Этот ключ задан на хостинге — удалите его там")
+        own.pop(i)
+        await bot.db.set_setting(g.id, "_ai_keys", own)
+        await bot.db.set_setting(g.id, "_ai_choice", {"key": None, "model": ((await bot.db.settings(g.id)).get("_ai_choice") or {}).get("model") or ""})
+        return {"ok": True}
 
     @app.post("/api/g/{gid}/assistant/choice")
     async def ai_choice(gid: int, request: Request, g: discord.Guild = Depends(guild_ctx)):
         b = await request.json()
-        n = len(assistant.api_keys())
+        n = len(await assistant.guild_keys(bot.db, g.id))
         k = b.get("key")
         k = int(k) if str(k).isdigit() and int(k) < n else None
         m = b.get("model") if b.get("model") in [x[0] for x in assistant.MODEL_CHOICES] else ""
@@ -290,9 +320,54 @@ def create_app(bot) -> FastAPI:
 
     @app.post("/api/g/{gid}/assistant/check")
     async def ai_check(gid: int, g: discord.Guild = Depends(guild_ctx)):
-        if not assistant.api_keys():
+        keys = await assistant.guild_keys(bot.db, g.id)
+        if not keys:
             raise HTTPException(503, "Ключи Gemini не заданы")
-        return {"keys": await assistant.check_keys((((await bot.db.settings(g.id)).get("_ai_choice") or {}).get("model")) or None)}
+        return {"keys": await assistant.check_keys((((await bot.db.settings(g.id)).get("_ai_choice") or {}).get("model")) or None, keys)}
+
+    # --- сценарии из блоков ---
+    @app.get("/api/g/{gid}/flows")
+    async def flows_list(gid: int, g: discord.Guild = Depends(guild_ctx)):
+        return {k: {**flows.public(v), "warnings": flows.lint(v)} for k, v in (await bot.db.items(g.id, flows.KIND)).items()}
+
+    @app.put("/api/g/{gid}/flows/{key}")
+    async def flows_put(gid: int, key: str, request: Request, g: discord.Guild = Depends(guild_ctx)):
+        key = key.lower()
+        if not valid_key(key):
+            raise HTTPException(400, "Неверный ключ сценария")
+        old = await bot.db.item(g.id, flows.KIND, key)
+        f = flows.norm_flow(await request.json(), old)
+        await bot.db.save_item(g.id, flows.KIND, key, f)
+        return {**flows.public(f), "warnings": flows.lint(f)}
+
+    @app.delete("/api/g/{gid}/flows/{key}")
+    async def flows_del(gid: int, key: str, g: discord.Guild = Depends(guild_ctx)):
+        await bot.db.del_item(g.id, flows.KIND, key.lower())
+        return {"ok": True}
+
+    @app.post("/api/g/{gid}/assistant/flow")
+    async def ai_flow(gid: int, request: Request, sess: dict = Depends(current_session), g: discord.Guild = Depends(guild_ctx)):
+        b = await request.json()
+        prompt = str(b.get("prompt") or "").strip()
+        if not prompt:
+            raise HTTPException(400, "Опишите, что должен делать сценарий")
+        hits = [t for t in ai_hits.get(sess["uid"], []) if t > time.time() - 60]
+        if len(hits) >= 10:
+            raise HTTPException(429, "Слишком часто — подождите минуту")
+        ai_hits[sess["uid"]] = hits + [time.time()]
+        st = await bot.db.settings(g.id)
+        ch = st.get("_ai_choice") or {}
+        try:
+            res = await assistant.ask_flow(prompt, await assistant.server_context(bot, g), b.get("flow"), b.get("history"),
+                                           ch.get("key"), ch.get("model") or None, await assistant.guild_keys(bot.db, g.id))
+        except assistant.AIError as e:
+            raise HTTPException(503, str(e))
+        raw = res.get("flow") if isinstance(res, dict) else None
+        if not isinstance(raw, dict):
+            return {"reply": str(res.get("reply") or "ИИ не смог собрать сценарий — переформулируйте.") if isinstance(res, dict) else "", "flow": None}
+        old = await bot.db.item(g.id, flows.KIND, str(b.get("key") or "").lower()) if b.get("key") else None
+        f = flows.norm_flow(assistant.resolve_flow(g, raw), old, plain=True)
+        return {"reply": str(res.get("reply") or "")[:1500], "flow": flows.public(f), "warnings": flows.lint(f), "raw_pw": True}
 
     @app.post("/api/g/{gid}/assistant/plan")
     async def ai_plan(gid: int, request: Request, sess: dict = Depends(current_session), g: discord.Guild = Depends(guild_ctx)):
@@ -306,7 +381,8 @@ def create_app(bot) -> FastAPI:
         ai_hits[sess["uid"]] = hits + [time.time()]
         try:
             ch = (await bot.db.settings(g.id)).get("_ai_choice") or {}
-            res = await assistant.ask(prompt, await assistant.server_context(bot, g), b.get("history"), ch.get("key"), ch.get("model") or None)
+            res = await assistant.ask(prompt, await assistant.server_context(bot, g), b.get("history"), ch.get("key"), ch.get("model") or None,
+                                      await assistant.guild_keys(bot.db, g.id))
         except assistant.AIError as e:
             raise HTTPException(503, str(e))
         acts, notes = assistant.validate(g, res.get("actions") if isinstance(res, dict) else [])

@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_i
     cat_key TEXT, status TEXT DEFAULT 'open', created_at INTEGER, closed_at INTEGER);
 CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT, channel_id TEXT, message_id TEXT, title TEXT,
     body TEXT, author_id TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS flow_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT, flow_key TEXT, block_id TEXT, user_id TEXT,
+    answers TEXT, status TEXT DEFAULT 'pending', reviewer_id TEXT, channel_id TEXT, message_id TEXT, created_at INTEGER, decided_at INTEGER);
+CREATE TABLE IF NOT EXISTS flow_done(guild_id TEXT, flow_key TEXT, block_id TEXT, user_id TEXT, ts INTEGER, PRIMARY KEY(guild_id,flow_key,block_id,user_id));
 CREATE TABLE IF NOT EXISTS seeded(guild_id TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS idx_app_user ON applications(guild_id,user_id);
 CREATE INDEX IF NOT EXISTS idx_cases_user ON cases(guild_id,user_id);

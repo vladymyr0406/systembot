@@ -20,6 +20,9 @@ async def dispatch(interaction: discord.Interaction, action: str):
     mod = ACTION_MODULE.get(kind)
     if mod and not (await bot.db.settings(interaction.guild_id)).get(mod, True):
         return await interaction.response.send_message(f"Модуль «{MODULE_NAME[mod]}» отключён администрацией.", ephemeral=True)
+    if kind == "flow":
+        from .. import flows
+        return await flows.run_button(interaction, arg)
     if kind == "role":
         return await toggle_role(interaction, arg)
     if kind == "msg":
